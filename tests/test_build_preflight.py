@@ -79,9 +79,10 @@ def test_every_service_has_a_lock_and_a_locked_dockerfile():
         dockerfile = (ROOT / build.DOCKERFILE.get(service, f"{service}/Dockerfile")).read_text()
         assert "--require-hashes" in dockerfile and "ARG PYTHON_IMAGE=" in dockerfile, service
 
-@pytest.mark.parametrize("service", build.SERVICES)
+@pytest.mark.parametrize("service", build.PACKAGES)
 def test_service_wheel_carries_declared_licence_files(tmp_path, monkeypatch, service):
     """Run the real wheel builder; only dependency downloads and assembly are faked."""
+    import hashlib
     import zipfile
     from boring_deploy import develop
 
@@ -99,8 +100,17 @@ def test_service_wheel_carries_declared_licence_files(tmp_path, monkeypatch, ser
     monkeypatch.setattr(develop, "target_lock", lambda python, source, *args: source)
     monkeypatch.setattr(build, "release_artifact", lambda *args: "assembly not exercised here")
     out = tmp_path / "release"
-    build.build(out, "linux", (service,), common_wheels=tmp_path)
-    (wheel,) = (out / service).glob("*.whl")
+    record = build.build(out, "linux", (service,), common_wheels=tmp_path)
+    built = record["services"][service]
+    wheel = out / service / built["wheel"]
+    if service == "mcp-ferry":
+        (tender,) = (out / service).glob("boring_mcp_tender-*.whl")
+        digest = hashlib.sha256(tender.read_bytes()).hexdigest()
+        assert built["wheels"][tender.name] == digest
+        version = tender.name.split("-")[1]
+        locked = (out / service / "requirements.txt").read_text()
+        assert f"boring-mcp-tender=={version} " in locked
+        assert f"--hash=sha256:{digest}" in locked
     with zipfile.ZipFile(wheel) as archive:
         for name in archive.namelist():
             if not name.endswith("/"):

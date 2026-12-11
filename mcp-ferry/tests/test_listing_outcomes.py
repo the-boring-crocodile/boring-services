@@ -1,5 +1,6 @@
 """Read-only tool listing cannot report unknown mutation effects."""
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -45,6 +46,38 @@ def test_listing_refuses_known_no_call_outcomes(monkeypatch, kind):
             assert outcome.value.as_data()["status"] == "refused"
             client.call_tool.assert_not_awaited()
             assert client.list_tools.await_count == (2 if kind == "page-count" else 1)
+        finally:
+            await upstream.close()
+    asyncio.run(scenario())
+
+
+def test_a_call_whose_time_runs_out_while_the_tool_list_loads_is_refused_timeout(monkeypatch):
+    """The shared tool-list fetch has more time than this caller has left. The caller's
+    wait ends first: refused `timeout` (nothing sent), not `unavailable`."""
+    async def scenario():
+        upstream = ferry.Upstream(load_backend("http://backend.invalid/mcp"))
+        listing_started = asyncio.Event()
+
+        async def slow(*args, **kwargs):
+            listing_started.set()
+            await asyncio.sleep(5)
+
+        client = SimpleNamespace(instructions="", call_tool=AsyncMock(), list_tools=AsyncMock(side_effect=slow))
+
+        @asynccontextmanager
+        async def connection():
+            yield client
+        monkeypatch.setattr(upstream, "_client", connection)
+        carried = ferry.Carried(upstream.backend, upstream, call_limit=10)
+        try:
+            deadline = time.monotonic() + 0.2
+            with pytest.raises(Refused) as outcome:
+                await carried.call("look", {}, deadline)
+            assert listing_started.is_set()
+            assert outcome.value.code == "timeout", outcome.value.as_data()
+            assert outcome.value.as_data()["status"] == "refused"
+            assert "nothing was sent" in str(outcome.value)
+            client.call_tool.assert_not_awaited()
         finally:
             await upstream.close()
     asyncio.run(scenario())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -13,6 +14,8 @@ import unicodedata
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from boring_service_kit.outcomes import Refused, Failed
+
+log = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 2 * 1024**3
 QUOTA_BYTES = 10 * 1024**3
@@ -119,6 +122,8 @@ class Store:
             self.max_file, self.quota = max_file, quota
             self.lifetime, self.retry, self.clock = lifetime, retry, clock
             self.lock = threading.RLock()
+            self.cleanup_lock = threading.Lock()
+            self.orphans: dict[Path, int] = {}
             self.active: dict[str, int] = {}
             self.db = sqlite3.connect(
                 self.root / "transfers.sqlite", check_same_thread=False
@@ -141,6 +146,10 @@ class Store:
               transfer_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, until REAL NOT NULL
             );
             """)
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(transfers)")}
+            if "payload_removed" not in columns:
+                with self.db:
+                    self.db.execute("ALTER TABLE transfers ADD COLUMN payload_removed INTEGER NOT NULL DEFAULT 0")
             self.reconcile()
 
             self.resources = resources.pop_all()
@@ -302,7 +311,7 @@ class Store:
             used = self.db.execute(
                 "SELECT coalesce(sum(reserved),0) FROM transfers"
             ).fetchone()[0]
-            if used + capacity > self.quota:
+            if used + sum(self.orphans.values()) + capacity > self.quota:
                 raise Refused("limit", "temporary storage quota reached")
             transfer_id, token = secrets.token_hex(16), secrets.token_urlsafe(32)
             now = self.clock()
@@ -439,8 +448,6 @@ class Store:
             if (
                 row["direction"] != "download"
                 or not self._live(row)
-                or not token
-                or row["download_hash"] != fingerprint(token)
             ):
                 raise Refused("forbidden", "download capability invalid or expired")
             if row["state"] == "claimed":
@@ -449,6 +456,8 @@ class Store:
                 return row["claim_until"]
             if row["state"] != "ready":
                 raise Refused("not_found", "download not ready")
+            if not token or row["download_hash"] != fingerprint(token):
+                raise Refused("forbidden", "download capability invalid or expired")
             # A configured retry window is used as given; the default one grows
             # with the file so a slow link can finish a large download.
             window = transfer_window(row["size"]) if self.retry == RETRY_SECONDS else self.retry
@@ -545,10 +554,12 @@ class Store:
                         (transfer_id, collector),
                     )
                 else:
-                    self.db.execute(
+                    removed = self.db.execute(
                         "DELETE FROM grants WHERE transfer_id=? AND collector=?",
                         (transfer_id, collector),
                     )
+                    if removed.rowcount:
+                        self.db.execute("DELETE FROM collect_tokens WHERE transfer_id=?", (transfer_id,))
             return {"granted": enabled}
 
     def revoke(self, transfer_id, owner):
@@ -570,64 +581,77 @@ class Store:
             self.db.execute("DELETE FROM collect_tokens WHERE transfer_id=?", (transfer_id,))
             # Collector must retain authority to retry a completed acknowledgement.
 
-    def cleanup(self):
-        """Expire what is past its deadline, delete the payloads of terminal
-        transfers nobody reads or writes, then release their quota.
+    def _unlink_payload(self, path):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            log.warning("Fishmarket cleanup pending for %s (%s)", path.stem, type(error).__name__)
+            return False
+        return True
 
-        The unlinks (slow for a large payload) run outside the store lock.
-        That is safe because terminal is final: no method moves a transfer out
-        of TERMINAL, and only live transfers become active (upload_start,
-        reader), so a payload collected here can no longer be opened by
-        anyone. Quota is released only after its payload is gone, as before:
-        an unlink that fails keeps the reservation and stops here; the next
-        cleanup retries it (unlinks are idempotent, concurrent cleanups too).
-        Callers holding the lock still unlink under it, so the store's own
-        methods call cleanup after leaving theirs."""
-        with self.lock:
-            now = self.clock()
-            settled = []
-            for record in self.db.execute("SELECT * FROM transfers").fetchall():
-                row = dict(record)
-                if row["state"] in LIVE and not self._live(row):
-                    self._terminal(row["id"], "expired")
-                    row["state"] = "expired"
-                if row["state"] in TERMINAL and row["id"] not in self.active:
-                    settled.append((row["id"], now > row["expires"] + 86400))
-        for transfer_id, forget in settled:
-            self.path(transfer_id).unlink(missing_ok=True)
-            self.path(transfer_id, ".part").unlink(missing_ok=True)
-            with self.lock, self.db:
-                self.db.execute(
-                    "UPDATE transfers SET reserved=0 WHERE id=?", (transfer_id,)
-                )
-                if forget:
-                    self.db.execute(
-                        "DELETE FROM grants WHERE transfer_id=?", (transfer_id,)
-                    )
-                    self.db.execute(
-                        "DELETE FROM transfers WHERE id=?", (transfer_id,)
-                    )
+    def cleanup(self):
+        """Settle terminal payloads before releasing quota or pruning receipts."""
+        with self.cleanup_lock:
+            with self.lock:
+                now = self.clock()
+                pending = []
+                for row in self.db.execute("SELECT * FROM transfers").fetchall():
+                    transfer_id = row["id"]
+                    terminal = row["state"] in TERMINAL
+                    if row["state"] in LIVE and not self._live(row, now):
+                        self._terminal(transfer_id, "expired")
+                        terminal = True
+                    forget = now > row["expires"] + 86400
+                    if terminal and transfer_id not in self.active and (forget or not row["payload_removed"]):
+                        pending.append((transfer_id, row["payload_removed"], forget))
+                orphans = tuple(self.orphans)
+            for path in orphans:
+                if self._unlink_payload(path):
+                    with self.lock:
+                        self.orphans.pop(path, None)
+            for transfer_id, removed, forget in pending:
+                if not removed:
+                    if not self._unlink_payload(self.path(transfer_id)):
+                        continue
+                    if not self._unlink_payload(self.path(transfer_id, ".part")):
+                        continue
+                with self.lock, self.db:
+                    if forget:
+                        self.db.execute("DELETE FROM grants WHERE transfer_id=?", (transfer_id,))
+                        self.db.execute("DELETE FROM transfers WHERE id=?", (transfer_id,))
+                    else:
+                        self.db.execute(
+                            "UPDATE transfers SET reserved=0,payload_removed=1 WHERE id=?", (transfer_id,)
+                        )
 
     def reconcile(self):
-        with self.lock:
-            # Only at startup, under the process lock: no running reader/writer exists.
-            self.cleanup()
-            for record in self.db.execute("SELECT * FROM transfers").fetchall():
-                row = dict(record)
+        # Startup owns the process lock and has no concurrent readers or writers.
+        self.cleanup()
+        for row in self.db.execute("SELECT * FROM transfers").fetchall():
+            if row["state"] in TERMINAL:
+                continue
+            try:
                 self._discard_unpublished(row)
-                if (
-                    row["state"] in {"ready", "claimed"}
-                    and not self.path(row["id"]).is_file()
-                ):
-                    raise RuntimeError(
-                        "published payload missing; state needs operator inspection"
-                    )
-            known = {r[0] for r in self.db.execute("SELECT id FROM transfers")}
-            for p in self.payloads.iterdir():
-                if (
-                    p.name.endswith((".bin", ".part"))
-                    and ID.fullmatch(p.stem)
-                    and p.stem not in known
-                ):
-                    p.unlink()
-            self.cleanup()
+            except OSError as error:
+                if row["state"] in {"pending", "uploading"}:
+                    self._terminal(row["id"], "deleted")
+                else:
+                    partial = self.path(row["id"], ".part")
+                    self.orphans[partial] = self._orphan_size(partial)
+                log.warning("Fishmarket recovery cleanup pending for %s (%s)",
+                            row["id"], type(error).__name__)
+            if row["state"] in {"ready", "claimed"} and not self.path(row["id"]).is_file():
+                raise RuntimeError("published payload missing; state needs operator inspection")
+        known = {row[0] for row in self.db.execute("SELECT id FROM transfers")}
+        for path in self.payloads.iterdir():
+            if path.name.endswith((".bin", ".part")) and ID.fullmatch(path.stem) and path.stem not in known:
+                self.orphans[path] = self._orphan_size(path)
+        self.cleanup()
+
+    def _orphan_size(self, path):
+        try:
+            return path.stat().st_size
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            return self.quota  # the bytes cannot be accounted for safely

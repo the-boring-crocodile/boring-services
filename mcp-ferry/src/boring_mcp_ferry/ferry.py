@@ -4,7 +4,7 @@ Towards the Pond each backend has its own front end, an MCP server on
 boring-service-kit: its own URL and port, the Crocodile's tokens checked by
 introspection (the Crocodile grant supplies the role), registration and heartbeat.
 Towards the backend the ferry is an MCP client, as a desktop client would be,
-on a URL only the ferry can reach. Only `tools/list` and `tools/call` cross;
+on a private URL or over a device's dial-in line. Only `tools/list` and `tools/call` cross;
 that is all a Pond's worker asks for.
 
 Contract of a call (`Carried.call`, for a backend's own front end and for a gateway's
@@ -37,29 +37,35 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlsplit
 
+import anyio
 import httpx2
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver import MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, Implementation, Tool, ToolAnnotations
+from mcp.types.jsonrpc import CONNECTION_CLOSED
 
-from boring_registry import PING_INTERVAL_SECONDS
+from boring_registry import PING_INTERVAL_SECONDS, POND_BUDGET_HEADER
 from boring_service_kit.access import require
 from boring_service_kit.calllog import CallLog
 from boring_service_kit.outcomes import Failed, Outcome, Refused
-from boring_service_kit.pond import attach_heartbeat, is_modern_discover
+from boring_service_kit.pond import attach_heartbeat, is_modern_discover, remaining_call_seconds
+from boring_mcp_tender.wire import CALL_BUDGET_META
 from boring_service_kit.tools import compact
 
 from . import __version__
 from .config import Backend, Gateway
+from .dial_in import DialInEndpoint
+from .line import Line, _Inbox
 
 from builtins import BaseExceptionGroup
 
@@ -69,11 +75,20 @@ HEALTH_SECONDS = 2.0           # one reachability check of a backend, within one
 TOOLS_FRESH_SECONDS = 60.0     # the backend's tool list is fetched again after this (one fetch at a time)
 FETCH_CAP_SECONDS = 30.0       # one tool-list fetch at most, when no call time bounds it
 HTTP_TIMEOUT_SECONDS = 30.0
+DEVICE_CALL_SECONDS = 120
+DEVICE_REPLY_MARGIN_SECONDS = 0.1
 _CALL_READ_TIMEOUT: ContextVar[float | None] = ContextVar("boring_mcp_ferry_call_read_timeout")
+_CALL_DEADLINE: ContextVar[float | None] = ContextVar("boring_mcp_ferry_call_deadline", default=None)
 
 # When the HTTP request reached the front end: the one deadline of a call counts from here, so
 # everything the SDK does for the request before call_tool (a tools/list, below) is inside it.
 _ARRIVED: ContextVar[float | None] = ContextVar("boring_mcp_ferry_arrived", default=None)
+
+# The connection a request must use (Upstream.source), set by Carried around a listing or a
+# call: a device's line, so that the tool list that decided a call's role and the call itself
+# go over the same line. Unset: whatever is connected now.
+_UNPINNED = object()
+_SOURCE: ContextVar[object] = ContextVar("boring_mcp_ferry_source", default=_UNPINNED)
 MAX_TOOL_PAGES = 20            # a backend's tools/list pagination, bounded
 MAX_TOOLS = 1000               # and the tools it may list in all
 
@@ -120,6 +135,8 @@ def _call_timeout(name: str, seconds: float) -> Failed:
 async def _set_read_timeout(request: httpx2.Request) -> None:
     # The SDK shares this client across front ends. Set the read cap on each HTTP request.
     request.extensions["timeout"]["read"] = _CALL_READ_TIMEOUT.get(HTTP_TIMEOUT_SECONDS)
+    if (deadline := _CALL_DEADLINE.get()) is not None:
+        request.headers[POND_BUDGET_HEADER] = str(max(0, int((deadline - time.monotonic()) * 1000)))
 
 
 class Upstream:
@@ -127,14 +144,17 @@ class Upstream:
 
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
-        self.http = httpx2.AsyncClient(headers=backend.headers, trust_env=False,
-                                       timeout=httpx2.Timeout(HTTP_TIMEOUT_SECONDS, connect=10.0),
-                                       event_hooks={"request": [_set_read_timeout]})
+        self.instructions: str | None = None
+        self.http: httpx2.AsyncClient | None = None
+        self._secrets: list[str] = []
+        if backend.url is not None:
+            self.http = httpx2.AsyncClient(headers=backend.headers, trust_env=False,
+                                           timeout=httpx2.Timeout(HTTP_TIMEOUT_SECONDS, connect=10.0),
+                                           event_hooks={"request": [_set_read_timeout]})
+            path = urlsplit(backend.url).path.rstrip("/")
+            self._secrets = [backend.url.rstrip("/")] + ([path] if path else [])
         self._health: tuple[float, bool] = (-1e9, False)
         self._health_lock = asyncio.Lock()
-        self.instructions: str | None = None
-        path = urlsplit(backend.url).path.rstrip("/")
-        self._secrets = [backend.url.rstrip("/")] + ([path] if path else [])
 
     def redact(self, text: str) -> str:
         """`text` without the backend's URL or path (either can hold its secret path)."""
@@ -146,6 +166,7 @@ class Upstream:
     async def _client(self) -> AsyncIterator[Client]:
         # mode="auto": the modern protocol where the backend has it, else the
         # initialize handshake (the session ends with the connection).
+        assert self.backend.url is not None and self.http is not None
         async with Client(streamable_http_client(self.backend.url, http_client=self.http),
                           mode="auto", cache=None,
                           client_info=Implementation(name="boring-mcp-ferry", version=__version__)) as client:
@@ -161,6 +182,13 @@ class Upstream:
             cause = _cause(error)
             if isinstance(cause, httpx2.ConnectError):
                 raise Refused("unavailable", f"the backend of {name} accepts no connection; nothing was sent") from None
+            if self.backend.device is not None and (
+                isinstance(cause, (anyio.BrokenResourceError, anyio.ClosedResourceError, anyio.EndOfStream))
+                or (isinstance(cause, MCPError) and cause.code == CONNECTION_CLOSED
+                    and not isinstance(cause, DeviceAnswer))
+            ):
+                raise Failed("unavailable", f"the connection to {name}'s device backend closed; "
+                             "the call may have run", effects="unknown") from None
             if isinstance(cause, MCPError):
                 raise Failed("upstream_error", f"{name}'s backend answered with a protocol error: "
                              f"{self.redact(cause.message)}",
@@ -195,16 +223,22 @@ class Upstream:
         result: list[Tool] = await self._request(listing)
         return result
 
-    async def call(self, name: str, arguments: dict[str, Any], read_timeout: float | None) -> CallToolResult:
-        async def calling(client: Client) -> CallToolResult:
-            result: CallToolResult = await client.call_tool(name, arguments)
-            return result
+    async def _call_request(self, work: Any, read_timeout: float | None) -> Any:
         setting = _CALL_READ_TIMEOUT.set(read_timeout)
         try:
-            result: CallToolResult = await self._request(calling)
-            return result
+            return await self._request(work)
         finally:
             _CALL_READ_TIMEOUT.reset(setting)
+
+    async def call(self, name: str, arguments: dict[str, Any], read_timeout: float | None) -> CallToolResult:
+        async def calling(client: Client) -> CallToolResult:
+            return await client.call_tool(name, arguments)
+        result: CallToolResult = await self._call_request(calling, read_timeout)
+        return result
+
+    def source(self) -> object | None:
+        """What a tool list is valid for: a URL backend has one source for good (None)."""
+        return None
 
     async def healthy(self) -> bool:
         """Whether the backend answers a connection, checked at most once per ping interval."""
@@ -231,7 +265,183 @@ class Upstream:
             return answer
 
     async def close(self) -> None:
-        await self.http.aclose()
+        if self.http is not None:
+            await self.http.aclose()
+
+
+class DeviceAnswer(MCPError):
+    """A device backend's own error answer whose code is also the SDK's CONNECTION_CLOSED
+    (-32000, a common server error code): an answer, not a closed connection."""
+
+
+def _device_answer(error: BaseException, reader: _Inbox | None) -> DeviceAnswer | None:
+    cause = _cause(error)
+    if (isinstance(cause, MCPError) and cause.code == CONNECTION_CLOSED and reader is not None
+            and reader.last_error_code == CONNECTION_CLOSED):
+        return DeviceAnswer(cause.code, cause.message, cause.data)
+    return None
+
+
+class _WarmDeviceSession:
+    """One task owns both ends of the SDK context, even across different callers."""
+
+    def __init__(self, line: Line, connection: AbstractAsyncContextManager[tuple[Client, _Inbox]]) -> None:
+        self.line = line
+        self.reader: _Inbox | None = None
+        self.idle = asyncio.Event()
+        self.idle.set()
+        self.ready: asyncio.Future[tuple[Client, _Inbox]] = asyncio.get_running_loop().create_future()
+        self.ready.add_done_callback(_retrieve)
+        self.task = asyncio.create_task(self._run(connection))
+        self.task.add_done_callback(_retrieve)
+
+    async def _run(self, connection: AbstractAsyncContextManager[tuple[Client, _Inbox]]) -> None:
+        try:
+            async with connection as (client, reader):
+                self.reader = reader
+                self.ready.set_result((client, reader))
+                await reader.ended.wait()
+                # A closing peer may already have sent the borrower's final reply.
+                await self.idle.wait()
+        except asyncio.CancelledError:
+            self.ready.cancel()
+            raise
+        except BaseException as error:
+            if not self.ready.done():
+                self.ready.set_exception(error)
+            raise
+
+    def usable(self, line: Line) -> bool:
+        return (self.line is line and not line.closed and not self.task.done() and not self.task.cancelling()
+                and (self.reader is None or not self.reader.ended.is_set()))
+
+    def stop(self) -> None:
+        if not self.task.done() and not self.task.cancelling():
+            self.task.cancel()
+
+
+class DialInUpstream(Upstream):
+    """One backend carried by a named device, optionally keeping one stream warm."""
+
+    async def call(self, name: str, arguments: dict[str, Any], read_timeout: float | None) -> CallToolResult:
+        async def calling(client: Client) -> CallToolResult:
+            deadline = _CALL_DEADLINE.get()
+            if deadline is None:
+                return await client.call_tool(name, arguments)
+            remaining = min(DEVICE_CALL_SECONDS, deadline - time.monotonic())
+            # Reserve part of short waits for the extra socket and HTTP reply hop.
+            budget = remaining - min(DEVICE_REPLY_MARGIN_SECONDS, remaining / 4)
+            milliseconds = int(budget * 1000)
+            if milliseconds <= 0:
+                raise Refused("not_admitted", "no time left for the device request; nothing was sent")
+            return await client.call_tool(name, arguments, meta={CALL_BUDGET_META: milliseconds})
+
+        result: CallToolResult = await self._call_request(calling, read_timeout)
+        return result
+
+    def __init__(self, backend: Backend, endpoint: DialInEndpoint) -> None:
+        super().__init__(backend)
+        assert backend.device is not None
+        self.device = backend.device
+        self.endpoint = endpoint
+        self._warm: _WarmDeviceSession | None = None
+        self._warm_lock = asyncio.Lock()
+
+    def source(self) -> object | None:
+        """The connected line: a tool list is valid only for the line it came from."""
+        return self.endpoint.current(self.device)
+
+    @asynccontextmanager
+    async def _connect(self, line: Line) -> AsyncIterator[tuple[Client, _Inbox]]:
+        reader: _Inbox | None = None
+
+        @asynccontextmanager
+        async def transport() -> AsyncIterator[Any]:
+            nonlocal reader
+            async with line.transport(self.backend.name) as streams:
+                reader = streams[0]
+                yield streams
+
+        try:
+            async with Client(transport(), mode="auto", cache=None,
+                              client_info=Implementation(name="boring-mcp-ferry", version=__version__)) as client:
+                assert reader is not None
+                yield client, reader
+        except BaseException as error:
+            if (answer := _device_answer(error, reader)) is not None:
+                raise answer from None
+            raise
+
+    @asynccontextmanager
+    async def _client(self) -> AsyncIterator[Client]:
+        pinned = _SOURCE.get()
+        line = self.endpoint.current(self.device) if pinned is _UNPINNED else pinned
+        if line is None:
+            raise Refused("unavailable", f"{self.backend.name}'s device is not connected; nothing was sent")
+        if not self.backend.keep_warm:
+            async with self._connect(line) as (client, _):
+                yield client
+            return
+        async with self._warm_lock:
+            # An older caller may have been waiting on a line that was replaced.
+            # It must not retire a session on the newer line or use its tool list.
+            if self.endpoint.current(self.device) is not line:
+                raise Refused("unavailable", f"{self.backend.name}'s device line changed; nothing was sent")
+            if self._warm is not None and not self._warm.usable(line):
+                self._warm.stop()
+                await asyncio.wait((self._warm.task,))
+                self._warm = None
+            if self.endpoint.current(self.device) is not line:
+                raise Refused("unavailable", f"{self.backend.name}'s device line changed; nothing was sent")
+            if self._warm is None:
+                self._warm = _WarmDeviceSession(line, self._connect(line))
+            session = self._warm
+            try:
+                client, reader = await asyncio.shield(session.ready)
+                if not session.usable(line):
+                    raise anyio.ClosedResourceError
+                reader.last_error_code = None
+                session.idle.clear()
+                try:
+                    yield client
+                finally:
+                    session.idle.set()
+            except BaseException as error:
+                # A failed or cancelled call is never replayed. Retire its stream before
+                # another caller can use the backend. The next caller opens a fresh one.
+                session.stop()
+                if (answer := _device_answer(error, session.reader)) is not None:
+                    raise answer from None
+                raise
+
+    async def close(self) -> None:
+        if self._warm is not None:
+            self._warm.stop()
+            await asyncio.wait((self._warm.task,))
+        await super().close()
+
+    async def _device_request(self, work: Any, seconds: float, *, calling: bool) -> Any:
+        # Start the clock before opening the stream, including the SDK handshake and all pages.
+        answered, result = await _bounded(asyncio.create_task(super()._request(work)), seconds)
+        if answered:
+            return result
+        if calling:
+            raise _call_timeout(self.backend.name, seconds)
+        raise Failed("timeout", f"{self.backend.name}'s device backend did not answer within {seconds:g} s",
+                     effects="unknown")
+
+    async def _request(self, work: Any) -> Any:
+        # Carried also bounds a shared listing by the frontend's configured call limit.
+        seconds = self.backend.timeout_seconds or HTTP_TIMEOUT_SECONDS
+        return await self._device_request(work, seconds, calling=False)
+
+    async def _call_request(self, work: Any, read_timeout: float | None) -> Any:
+        seconds = min(limit for limit in (DEVICE_CALL_SECONDS, self.backend.timeout_seconds, read_timeout)
+                      if limit is not None)
+        return await self._device_request(work, seconds, calling=True)
+
+    async def healthy(self) -> bool:
+        return self.endpoint.current(self.device) is not None
 
 
 class Carried:
@@ -245,44 +455,65 @@ class Carried:
         self.timeout = min(limits) if limits else None
         self.tools: dict[str, Tool] = {}
         self.fetched = -1e9
-        self._fetching: asyncio.Future[dict[str, Tool]] | None = None
+        self.source: object | None = None  # the connection the cached list came from
+        self._fetching: asyncio.Future[tuple[dict[str, Tool], object | None]] | None = None
+        self._fetching_source: object | None = None
 
-    async def _refresh(self) -> dict[str, Tool]:
-        tools = await self.upstream.tools()
-        self.tools = {tool.name: tool for tool in tools if self.backend.offers(tool.name)}
-        self.fetched = time.monotonic()
-        return self.tools
+    async def _refresh(self) -> tuple[dict[str, Tool], object | None]:
+        source = self.upstream.source()
+        _SOURCE.set(source)  # this task's own context: the listing goes over that connection
+        instructions = self.upstream.instructions
+        listed = await self.upstream.tools()
+        tools = {tool.name: tool for tool in listed if self.backend.offers(tool.name)}
+        if self.upstream.source() is source:  # a list from a line replaced meanwhile is not kept
+            self.tools, self.source, self.fetched = tools, source, time.monotonic()
+        else:
+            self.upstream.instructions = instructions  # nor that line's instructions
+        return tools, source
 
-    async def _capped_refresh(self) -> dict[str, Tool]:
+    async def _capped_refresh(self) -> tuple[dict[str, Tool], object | None]:
         """The shared fetch, bounded on its own: a backend that keeps the stream open without
         answering must not hold every later call behind one fetch that never ends."""
         cap = self.timeout or FETCH_CAP_SECONDS
-        answered, tools = await _bounded(asyncio.ensure_future(self._refresh()), cap)
+        answered, listing = await _bounded(asyncio.ensure_future(self._refresh()), cap)
         if not answered:
             raise Refused("timeout", f"{self.backend.name}'s backend did not list its tools within {cap:g} s")
-        result: dict[str, Tool] = tools
+        result: tuple[dict[str, Tool], object | None] = listing
         return result
 
     def deadline(self) -> float | None:
-        if self.timeout is None:
-            return None
+        now = time.monotonic()
         arrived = _ARRIVED.get()
-        return (time.monotonic() if arrived is None else arrived) + self.timeout
+        local = (now if arrived is None else arrived) + (math.inf if self.timeout is None else self.timeout)
+        limit = min(local, now + remaining_call_seconds(math.inf))
+        return limit if math.isfinite(limit) else None
 
     async def listed(self, deadline: float | None) -> dict[str, Tool]:
-        """The offered tools: the cached list while fresh, else one fetch shared by everyone who
-        asks meanwhile, waited for within `deadline`. Any failure is a refusal: no call was sent."""
-        if time.monotonic() - self.fetched < TOOLS_FRESH_SECONDS:
-            return self.tools
-        if self._fetching is None or self._fetching.done():
+        """The offered tools (see `listing`)."""
+        tools, _ = await self.listing(deadline)
+        return tools
+
+    async def listing(self, deadline: float | None) -> tuple[dict[str, Tool], object | None]:
+        """The offered tools and the connection they came from: the cached list while fresh and
+        from the connection there is now, else one fetch shared by everyone who asks meanwhile,
+        waited for within `deadline`. Any failure is a refusal: no call was sent."""
+        source = self.upstream.source()
+        if time.monotonic() - self.fetched < TOOLS_FRESH_SECONDS and self.source is source:
+            return self.tools, source
+        if self._fetching is None or self._fetching.done() or self._fetching_source is not source:
             self._fetching = asyncio.ensure_future(self._capped_refresh())
+            self._fetching_source = source
         try:
             return await self.within(self._fetching, deadline, shared=True)
         except Refused:
             raise
         except Outcome as outcome:
-            raise Refused("unavailable", f"{self.backend.name}'s backend did not list its tools "
-                          f"({outcome.code}); nothing was sent") from None
+            # This caller's time ran out while the shared fetch goes on: a timeout, not an
+            # unavailable backend. No call was sent either way.
+            message = f"{self.backend.name}'s backend did not list its tools ({outcome.code}); nothing was sent"
+            if outcome.code == "timeout":
+                raise Refused("timeout", message) from None
+            raise Refused("unavailable", message) from None
 
     async def within(self, work: Any, deadline: float | None, shared: bool = False) -> Any:
         """`work` (a coroutine, or a task others `shared`) within what is left of `deadline`:
@@ -297,29 +528,41 @@ class Carried:
         answered, result = await _bounded(asyncio.ensure_future(work), left, cancel=not shared)
         if answered:
             return result
-        raise _call_timeout(self.backend.name, self.timeout)
+        arrived = _ARRIVED.get()
+        raise _call_timeout(self.backend.name, left if arrived is None else deadline - arrived)
 
-    async def offered(self, name: str, deadline: float | None) -> Tool:
-        """The tool, from a tool list at most TOOLS_FRESH_SECONDS old (an unknown name does not
-        fetch it again while it is fresh, so unknown names cannot hammer the backend)."""
+    async def offered(self, name: str, deadline: float | None) -> tuple[Tool, object | None]:
+        """The tool and its connection, from a tool list at most TOOLS_FRESH_SECONDS old (an
+        unknown name does not fetch it again while it is fresh, so unknown names cannot hammer
+        the backend)."""
         if not self.backend.offers(name):
             raise Refused("not_found", f"{self.backend.name} has no tool {name!r}")
-        tool = (await self.listed(deadline)).get(name)
+        tools, source = await self.listing(deadline)
+        tool = tools.get(name)
         if tool is None:
             raise Refused("not_found", f"{self.backend.name} has no tool {name!r}")
-        return tool
+        return tool, source
 
     async def call(self, name: str, arguments: dict[str, Any], deadline: float | None,
                    read_only_only: bool = False) -> CallToolResult:
         """Check the tool and the caller's role (read-only hint: reader, else writer), then call it.
         `read_only_only`: refuse a tool that is not marked read-only (a gateway's service_read)."""
-        tool = await self.offered(name, deadline)
+        tool, source = await self.offered(name, deadline)
         read_only = bool(tool.annotations and tool.annotations.read_only_hint)
         if read_only_only and not read_only:
             raise Refused("forbidden", f"{self.backend.name}.{name} changes something (not marked read-only): "
                           "use service_call")
         require("reader" if read_only else "writer")
-        result: CallToolResult = await self.within(self.upstream.call(name, arguments, self.timeout), deadline)
+        # Over the connection whose list decided the role: a device line replaced meanwhile
+        # refuses the call (nothing sent) instead of a newer line running it.
+        pinned = _SOURCE.set(source)
+        budget = _CALL_DEADLINE.set(deadline)
+        try:
+            result: CallToolResult = await self.within(self.upstream.call(name, arguments, self.timeout),
+                                                       deadline)
+        finally:
+            _CALL_DEADLINE.reset(budget)
+            _SOURCE.reset(pinned)
         return result
 
 
@@ -467,16 +710,39 @@ def _size(result: CallToolResult) -> int:
     return len(json.dumps(result.model_dump(mode="json", by_alias=True, exclude_none=True)))
 
 
+async def _not_found(send: Any) -> None:
+    await send({"type": "http.response.start", "status": 404,
+                "headers": [(b"content-type", b"text/plain; charset=utf-8"), (b"content-length", b"9")]})
+    await send({"type": "http.response.body", "body": b"Not Found"})
+
+
+def _slashed(scope: Any) -> bool:
+    """A path with a trailing slash (other than "/"): no Ferry route has one. Starlette would
+    redirect it to the path without the slash, built from the request's own Host and a scheme it
+    cannot know behind a proxy (http)."""
+    path = scope.get("path", "")
+    return path != "/" and path.endswith("/")
+
+
 class ArrivalGate:
-    """The front end's ASGI app, noting when each request arrived (the start of a call's deadline)."""
+    """The front end's ASGI app, noting when each request arrived (the start of a call's deadline).
+    A path with a trailing slash is not found (`_slashed`)."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "http":
-            _ARRIVED.set(time.monotonic())
-        await self.app(scope, receive, send)
+            if _slashed(scope):
+                await _not_found(send)
+                return
+            started = _ARRIVED.set(time.monotonic())
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                _ARRIVED.reset(started)
+        else:
+            await self.app(scope, receive, send)
 
 
 class HealthGate(ArrivalGate):
@@ -487,7 +753,7 @@ class HealthGate(ArrivalGate):
         self.upstream = upstream
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if (scope["type"] == "http" and is_modern_discover(scope["headers"])
+        if (scope["type"] == "http" and not _slashed(scope) and is_modern_discover(scope["headers"])
                 and not await self.upstream.healthy()):
             body = json.dumps({"error": f"the backend of {self.upstream.backend.name} is not reachable"}).encode()
             await send({"type": "http.response.start", "status": 503,

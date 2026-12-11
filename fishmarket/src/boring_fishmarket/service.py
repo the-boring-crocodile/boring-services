@@ -86,7 +86,7 @@ def build_server(store, base, config, unsafe_url_auth=False):
         "writer",
         "Issue a fresh download link after depositing the file. Give the recipient the url and "
         "separate token, or open_url if enabled. It contains the token. The first browser to "
-        "press Download gets a ten-minute retry window. Keep tokens out of chat, notes and logs.",
+        "press Download can retry until the deadline shown on the page. Keep tokens out of chat, notes and logs.",
     )
     def open_download(transfer_id: TransferID):
         return browser_receipt(base, store.open_download(transfer_id, calling_author()), unsafe_url_auth)

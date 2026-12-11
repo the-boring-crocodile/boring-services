@@ -9,13 +9,15 @@ No service needs a Pond.
 |---|---|
 | [Knowledge](knowledge/README.md) | Shared notebooks with append-only, attributed history |
 | [Canvas](canvas/README.md) | Drawings (Excalidraw) that agents push and people draw on in the browser |
-| [Fishmarket](fishmarket/README.md) | Temporary one-file handovers between an agent and a browser |
+| [Fishmarket](fishmarket/README.md) ([Windows install](INSTALL-FISHMARKET-WINDOWS.md)) | Temporary one-file handovers between an agent and a browser |
 | [D365 Sourcecache](sourcecache-d365/README.md) | Immutable indexes of D365 source: elements, labels, search |
 
 [MCP Ferry](mcp-ferry/README.md) carries selected backends behind four
 discovery and call tools. Use it when a client benefits from a smaller tool
 list. The backends retain their operations, permissions and running-job
-handles; the gateway forwards their results without retrying their work.
+handles. The gateway forwards their results without retrying their work.
+[MCP Tender](mcp-tender/README.md) runs on the computer with the backends and
+opens an outbound connection to Ferry.
 
 [Boring Tunnel](tunnel/README.md) is a separate optional Linux component for
 pondNT's desktop tunnel: restricted SSH account and Crocodile service registration,
@@ -189,7 +191,7 @@ from the [releases page](https://github.com/the-boring-crocodile/boring-services
 The download block starts with Canvas. To install a different service, use
 its `V` and `S` assignment from the update blocks below.
 
-    V=0.3.0 S=canvas
+    V=0.3.1 S=canvas
     f=boring-$S-$V-linux-x86_64.tar.gz
     u=https://github.com/the-boring-crocodile/boring-services/releases/download/$S-v$V
     mkdir -p ~/Downloads && cd ~/Downloads &&
@@ -238,7 +240,9 @@ The proxy's Docker network must exist; it reaches the service as
 
 For a proxy on the host, use a dedicated network and add `--loopback-port`
 to publish `127.0.0.1:18518`. Add `--unsafe-url-auth` only when receipts
-should carry a link with its token.
+should carry a link with its token. The deploy smoke check requests a generic
+Fishmarket download page and its JavaScript through the configured public URL.
+These checks leave transfer state untouched.
 
 #### MCP Ferry
 
@@ -306,7 +310,7 @@ from the 0.5 family release set.
 
 Canvas:
 
-    V=0.3.0 S=canvas
+    V=0.3.1 S=canvas
     f=boring-$S-$V-linux-x86_64.tar.gz
     u=https://github.com/the-boring-crocodile/boring-services/releases/download/$S-v$V
     mkdir -p ~/Downloads && cd ~/Downloads &&
@@ -318,7 +322,7 @@ Canvas:
 
 Knowledge:
 
-    V=0.3.0 S=knowledge
+    V=0.3.1 S=knowledge
     f=boring-$S-$V-linux-x86_64.tar.gz
     u=https://github.com/the-boring-crocodile/boring-services/releases/download/$S-v$V
     mkdir -p ~/Downloads && cd ~/Downloads &&
@@ -330,7 +334,7 @@ Knowledge:
 
 Sourcecache:
 
-    V=0.2.0 S=sourcecache-d365
+    V=0.2.1 S=sourcecache-d365
     f=boring-$S-$V-linux-x86_64.tar.gz
     u=https://github.com/the-boring-crocodile/boring-services/releases/download/$S-v$V
     mkdir -p ~/Downloads && cd ~/Downloads &&
@@ -342,7 +346,7 @@ Sourcecache:
 
 Fishmarket:
 
-    V=0.2.0 S=fishmarket
+    V=0.2.1 S=fishmarket
     f=boring-$S-$V-linux-x86_64.tar.gz
     u=https://github.com/the-boring-crocodile/boring-services/releases/download/$S-v$V
     mkdir -p ~/Downloads && cd ~/Downloads &&
@@ -354,7 +358,7 @@ Fishmarket:
 
 MCP Ferry:
 
-    V=0.2.0 S=mcp-ferry
+    V=0.2.1 S=mcp-ferry
     f=boring-$S-$V-linux-x86_64.tar.gz
     u=https://github.com/the-boring-crocodile/boring-services/releases/download/$S-v$V
     mkdir -p ~/Downloads && cd ~/Downloads &&

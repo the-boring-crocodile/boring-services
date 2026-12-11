@@ -609,10 +609,19 @@ def _ferry_listeners(ctx, settings, text):
     def read_text(path, encoding):
         with root_input(_input_path(path)) as source:
             return source.read_text(encoding)
-    fronts = read(directory / CONFIG_NAME, read_text=read_text).frontends
-    if len(fronts) > len(ports):
-        raise Failure("Ferry Compose has fewer target ports than selected frontends")
+    ferry = read(directory / CONFIG_NAME, read_text=read_text)
+    fronts = ferry.frontends
+    # The device listener takes the next target port after the front ends, keyed by
+    # config.json's path inside the container (Ferry's dial_in_listener reads it there).
+    needed = len(fronts) + (ferry.dial_in is not None)
+    if needed > len(ports):
+        raise Failure("Ferry Compose has fewer target ports than selected frontends"
+                      + (" plus the dial-in listener" if ferry.dial_in is not None else ""))
+    if ferry.dial_in is not None and ferry.dial_in.port is not None:
+        raise Failure("Ferry dial_in: leave out bind and port; the installer assigns the listener")
     listeners = {}
+    if ferry.dial_in is not None:
+        listeners[str(Path("/run/config") / CONFIG_NAME)] = {"bind": bind, "port": ports[len(fronts)]}
     for front, port in zip(fronts, ports):
         with root_input(_input_path(front.service)):
             try:

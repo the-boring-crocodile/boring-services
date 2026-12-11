@@ -18,16 +18,16 @@ attrs==26.1.0 \
     # via
     #   jsonschema
     #   referencing
-boring-outcomes==0.8.0 \
-    --hash=sha256:edba55bc3c63f0d0b7f35ad7e5c0d0a55c57cdf92b33cc5a81795ec569c8c937
+boring-outcomes==0.8.1 \
+    --hash=sha256:11c9ee1a5ffa015ac819af98f616a5bd1d20c366f4cbeee8ec44a3bf85b7acbc
     # via boring-service-kit
-boring-registry==0.8.0 \
-    --hash=sha256:6cfe7ef6283fc0cb29caa97052bf50abbc7f949199b8b1e21377c5527795dbdf
+boring-registry==0.8.1 \
+    --hash=sha256:930a6587dba15f5b9a6f6ce2590dc34d1cfaa60c3bb42bbb6685ef26dad3b7fd
     # via
     #   boring-sourcecache-d365 (sourcecache-d365/pyproject.toml)
     #   boring-service-kit
-boring-service-kit==0.8.0 \
-    --hash=sha256:01921fe436f9f1a0ee3550573827c3a09935189821b6131a6b2489d1afc20fb8
+boring-service-kit==0.8.1 \
+    --hash=sha256:0c46a6ee5ae37fd6052db3d9522926d22c5a1ba977a564a4c8dede83733be2d0
     # via boring-sourcecache-d365 (sourcecache-d365/pyproject.toml)
 cffi==2.1.1 ; platform_python_implementation != 'PyPy' \
     --hash=sha256:046bfc24911b37851ee1b51aab8bffe713d89c68c6a057b09484ce9fd5f69b4e \

@@ -102,7 +102,7 @@ def write_config(tmp_path, service, backend_url, tools=None, name="fixture", own
 async def ferry_with(tmp_path, backend_url, tools=None, timeout_seconds=None):
     service = Service()
     path = write_config(tmp_path, service, backend_url, tools, timeout_seconds=timeout_seconds)
-    (front,), upstreams = prepare(path, tmp_path / "state", True)
+    (front,), upstreams, _ = prepare(path, tmp_path / "state", True)
     service.app = front.app
     async with service:
         yield service, front
@@ -240,6 +240,31 @@ def test_one_deadline_covers_the_tool_list_and_the_call(tmp_path):
             error, failed = await svc.result("slow", {"seconds": 0.6}, "pond")  # 0.5 + 0.6 > 0.8
             assert error and failed["code"] == "timeout"
             assert time.monotonic() - started < 1.05  # one 0.8 s deadline, not two
+    asyncio.run(scenario())
+
+
+def test_short_incoming_budget_caps_ferry_and_direct_http(tmp_path):
+    async def scenario():
+        async with backend(free_port()) as url, ferry_with(tmp_path, url, timeout_seconds=30) as (svc, front):
+            carried = front.server.carried
+            assert await svc.result("look", {"where": "warm"}) == (False, "seen warm")
+            budgets = []
+
+            async def collect(request):
+                if request.headers.get("mcp-method") == "tools/call":
+                    budgets.append(int(request.headers["pond-budget-ms"]))
+
+            carried.upstream.http.event_hooks["request"].append(collect)
+            body = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "slow", "arguments": {"seconds": 2}, "_meta": mcp_meta("pond")}}
+            headers = {**mcp_headers("tools/call"), "Authorization": "Bearer pond",
+                       "Mcp-Name": "slow", "pond-budget-ms": "400"}
+            started = time.monotonic()
+            response = await svc.client.post("/mcp", headers=headers, json=body)
+            assert time.monotonic() - started < 1
+            assert budgets and 0 < budgets[0] < 400
+            detail = json.loads(response.json()["result"]["content"][0]["text"])
+            assert detail["code"] == "timeout" and detail["effects"] == "unknown"
     asyncio.run(scenario())
 
 
@@ -463,8 +488,8 @@ def test_a_backend_front_end_may_take_access_keys(tmp_path):
     (tmp_path / "s.json").write_text(json.dumps({"url": "http://127.0.0.1:18600/mcp", "mode": "keys", "keys": {"file": "keys.json"}}))
     (tmp_path / "config.json").write_text(json.dumps({"backends": {"a": {
         "service": "s.json", "upstream": {"url": "http://x/mcp"}}}}))
-    fronts, upstreams = prepare(tmp_path / "config.json", None, False)
-    assert [f.name for f in fronts] == ["a"] and len(upstreams) == 1
+    fronts, upstreams, dial_in = prepare(tmp_path / "config.json", None, False)
+    assert [f.name for f in fronts] == ["a"] and len(upstreams) == 1 and dial_in is None
 
 
 def test_sigterm_stops_every_front_end(tmp_path):
@@ -519,7 +544,7 @@ async def gateway_with(tmp_path, backend_url):
                         "guide_file": "guide.md"},
             "down": {"upstream": {"url": f"http://127.0.0.1:{free_port()}/mcp"}}},
         "gateways": {"services": {"service": "gateway.json", "backends": ["fixture", "down"]}}}))
-    (front,), upstreams = prepare(tmp_path / "config.json", tmp_path / "state", True)
+    (front,), upstreams, _ = prepare(tmp_path / "config.json", tmp_path / "state", True)
     service.app = front.app
     async with service:
         yield service, front
@@ -594,7 +619,7 @@ def test_a_gateway_may_take_the_box_access_keys(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({
         "backends": {"a": {"upstream": {"url": "http://127.0.0.1:1/mcp"}}},
         "gateways": {"g": {"service": "g.json", "backends": ["a"]}}}))
-    fronts, upstreams = prepare(tmp_path / "config.json", None, False)
+    fronts, upstreams, _ = prepare(tmp_path / "config.json", None, False)
     assert [f.name for f in fronts] == ["g"] and len(upstreams) == 1
 
 
@@ -630,7 +655,7 @@ def test_a_front_end_may_sign_its_person_in_itself(tmp_path, kind):
     config = ({"backends": {"a": {**upstream, "service": service}}} if kind == "backend" else
               {"backends": {"a": upstream, "b": upstream}, "gateways": {"g": {"service": service, "backends": ["a", "b"]}}})
     (tmp_path / "config.json").write_text(json.dumps(config))
-    fronts, _ = prepare(tmp_path / "config.json", None, False)
+    fronts, _, _ = prepare(tmp_path / "config.json", None, False)
     assert len(fronts) == 1 and fronts[0].config.issuer is not None and fronts[0].config.watchdog is None
     metadata, unsigned = signin_and_challenge(fronts[0], 18601)
     assert metadata.status_code == 200 and metadata.json()["issuer"].startswith("http://127.0.0.1:18601")
@@ -663,7 +688,7 @@ def test_a_front_end_without_a_pond_keeps_its_backend_state_to_itself(tmp_path):
         door = own_signin(tmp_path, "door", 18601)
         (tmp_path / "config.json").write_text(json.dumps({"backends": {"one": {
             "service": door, "upstream": {"url": f"http://127.0.0.1:{free_port()}/mcp"}}}}))
-        (front,), upstreams = prepare(tmp_path / "config.json", None, False)
+        (front,), upstreams, _ = prepare(tmp_path / "config.json", None, False)
         try:
             async with Service(front.app, "http://127.0.0.1:18601/mcp") as svc:
                 response = await discover_request(svc)
@@ -683,7 +708,7 @@ def test_a_pond_and_a_person_reach_one_backend_through_two_front_ends(tmp_path):
         config = json.loads((tmp_path / "config.json").read_text())
         config["gateways"] = {"tools": {"service": own_signin(tmp_path, "tools", 18601), "backends": ["fixture"]}}
         (tmp_path / "config.json").write_text(json.dumps(config))
-        fronts, upstreams = prepare(tmp_path / "config.json", None, False)
+        fronts, upstreams, _ = prepare(tmp_path / "config.json", None, False)
         assert [f.name for f in fronts] == ["fixture", "tools"] and len(upstreams) == 1
         pond_front, person = fronts
         assert pond_front.config.watchdog is not None and pond_front.config.issuer is None
@@ -696,3 +721,64 @@ def test_a_missing_guide_leaves_the_guide_out_and_the_gateway_up(tmp_path, caplo
                                                       "gateways": {"g": {"service": "g.json", "backends": ["a"]}}}))
     ferry = read(tmp_path / "config.json")
     assert ferry.backends[0].guide is None and "guide_file cannot be read" in caplog.text
+
+
+def test_no_path_with_a_trailing_slash_is_redirected(tmp_path):
+    """Attack F-D1: behind a proxy Starlette's slash redirect would send callers to http:// and
+    to whatever Host they named. Every front end answers any path ending in "/" (other than "/")
+    with 404: the MCP path and the sign-in routes of a front end that is its own issuer alike,
+    and a backend's HealthGate before it looks at the backend."""
+    import asyncio as _asyncio
+    from boring_mcp_ferry.ferry import ArrivalGate, HealthGate
+    from boring_mcp_ferry.server import prepare
+
+    port = free_port()
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"backends": {"fixture": {"service": own_signin(tmp_path, "door", port),
+                                                         "upstream": {"url": "http://127.0.0.1:9/mcp"}}}}))
+    fronts, upstreams, _ = prepare(path, None, False)
+
+    async def answer(app, target, headers=()):
+        sent = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": target, "raw_path": target.encode(),
+                 "query_string": b"", "headers": [(b"host", b"evil.example"), *headers], "scheme": "http",
+                 "server": ("127.0.0.1", port), "client": ("127.0.0.1", 1), "root_path": ""}
+        await app(scope, receive, send)
+        return sent[0]["status"], dict(sent[0]["headers"])
+
+    class NotAsked:
+        backend = None
+
+        async def healthy(self):
+            raise AssertionError("a slashed path must not reach the health check")
+
+    async def scenario():
+        for target in ("/mcp/", "/mcp//", "/authorize/", "/token/", "/approve/",
+                       "/.well-known/oauth-authorization-server/"):
+            status, headers = await answer(fronts[0].app, target)
+            assert (target, status) == (target, 404) and b"location" not in headers
+        seen = []
+
+        async def inner(scope, receive, send):
+            seen.append(scope["path"])
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        for target in ("/mcp", "/", "/.well-known/oauth-protected-resource/mcp"):
+            assert (await answer(ArrivalGate(inner), target))[0] == 204
+        assert seen == ["/mcp", "/", "/.well-known/oauth-protected-resource/mcp"]
+        from boring_service_kit.pond import MODERN_PROTOCOL_VERSIONS
+        discover = [(b"mcp-method", b"server/discover"),
+                    (b"mcp-protocol-version", sorted(MODERN_PROTOCOL_VERSIONS)[-1].encode())]
+        assert (await answer(HealthGate(inner, NotAsked()), "/mcp/", discover))[0] == 404
+        for upstream in upstreams:
+            await upstream.close()
+
+    _asyncio.run(scenario())

@@ -3,6 +3,48 @@
 Notable changes per release, newest first ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 [SemVer](https://semver.org/); each service is tagged on its own, `SERVICE-vX.Y.Z`, e.g. `canvas-v0.2.19`).
 
+## MCP Ferry 0.2.1 and MCP Tender 0.1.0
+
+A computer behind NAT can expose selected MCP servers by opening an outbound
+WebSocket to Ferry. Tender runs on that computer and connects to loopback
+HTTP servers or starts local stdio servers. A private `headers_file` gives
+each HTTP backend its own credentials. Tender reports whether its line is
+connected and which backends have answered. HTTP cookies belong to one
+relay. Ferry and Tender narrow carried HTTP calls to their remaining
+foreground budget. Update Tender before Ferry for the local budget to
+take effect. See the [Tender guide](mcp-tender/README.md).
+
+**Before upgrading Ferry**, review the tools each backend advertises and who
+has writer access. Omitting `tools` exposes every advertised tool, including
+code execution if the backend offers it. Use an explicit allowlist to limit
+that set. Use the exact MCP URL without a trailing slash. Dial-in is optional.
+
+Ferry rechecks the tool list after a device reconnects. A lost reply can
+follow a completed write. Check the target before repeating the call. For
+slow-starting servers, `upstream.keep_warm` reuses a session across requests.
+See [device configuration](mcp-ferry/README.md#dial-in-devices).
+
+## Fishmarket 0.2.1
+
+- The Windows x64 wheel-set ZIP includes the offline configuration and
+  [installation guide](INSTALL-FISHMARKET-WINDOWS.md).
+- A download claimed by one browser survives a refresh, a return from webmail
+  or a lost first response in that browser until the displayed retry deadline.
+  Downloads require cookies and Web Locks support.
+- Collection grant removal invalidates an outstanding collection token. If
+  file deletion fails, the transfer retains its quota reservation and other
+  transfers can still be cleaned up.
+- The transfer helper prints a deposit ID before upload. `open-download ID`
+  recovers its link. A collection whose acknowledgement was lost reports how
+  to retry after saving the file.
+
+## Canvas 0.3.1, Knowledge 0.3.1, D365 Sourcecache 0.2.1 and Tunnel 0.1.1
+
+Canvas ships a rebuilt editor with DOMPurify 3.5.1. The frontend build also uses cross-spawn 7.1.2.
+
+The release packages use the December Common 0.8.1 build. Existing service
+configuration and the optional SSH tunnel follow their usual upgrade procedures.
+
 ## Canvas 0.3.0 — 2026-11-19
 
 ### Upgrading

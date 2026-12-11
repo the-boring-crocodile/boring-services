@@ -142,7 +142,7 @@ def test_single_service_smoke_uses_validated_authority_for_registration(tmp_path
         assert args[0] == "logs"
         return SimpleNamespace(stdout="")
     monkeypatch.setattr(steps, "_compose", compose)
-    ctx = deploy_context(home=tmp_path, log=lambda _: None)
+    ctx = deploy_context(home=tmp_path, log=lambda _: None, release=SimpleNamespace(component="boring-knowledge"))
     if crocodile:
         with pytest.raises(boring_deploy.Failure, match="no Pond registration by managed"):
             steps.smoke(ctx)

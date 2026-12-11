@@ -22,7 +22,7 @@ from _develop import load
 _, develop = load()
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVICES = ("knowledge", "canvas", "sourcecache-d365", "fishmarket", "mcp-ferry")
+SERVICES = ("knowledge", "canvas", "sourcecache-d365", "fishmarket", "mcp-ferry", "mcp-tender")
 TOGETHER = ("knowledge", "canvas", "sourcecache-d365")
 FERRY_DEPLOY_TESTS = (
     "tests/test_deploy_config.py",
@@ -42,9 +42,10 @@ def main():
     failed = []
     with tempfile.TemporaryDirectory(prefix="services-check-") as tmp:
         tmp = Path(tmp)
-        runs = [(s, (s,), ROOT / s, ("tests",)) for s in SERVICES]
+        runs = [(s, (s, "mcp-tender") if s == "mcp-ferry" else (s,), ROOT / s, ("tests",))
+                for s in SERVICES]
         runs += [
-            ("ferry-deploy", ("mcp-ferry",), ROOT, FERRY_DEPLOY_TESTS),
+            ("ferry-deploy", ("mcp-ferry", "mcp-tender"), ROOT, FERRY_DEPLOY_TESTS),
             ("together", TOGETHER, ROOT, ("tests", *(f"--ignore={p}" for p in FERRY_DEPLOY_TESTS))),
         ]
         for name, members, where, tests in runs:

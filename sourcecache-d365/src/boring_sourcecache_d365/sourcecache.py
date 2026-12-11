@@ -19,6 +19,7 @@ key go through `files`' indexes, never through a scan of the FTS table.
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 import uuid
 import os
@@ -35,6 +36,7 @@ from typing import Any, Iterator
 
 from . import __version__
 from boring_service_kit.outcomes import Failed, Refused
+from boring_service_kit.pond import remaining_call_seconds
 
 SKIP_DIRS = {"bin", "XppMetadata", "Resources", "obj", ".git", ".vs"}
 TEXT_SUFFIXES = {".xml", ".txt"}
@@ -423,15 +425,19 @@ class Index:
         return 1 if deadline is not None and time.monotonic() > deadline else 0
 
     def _guarded(self, call: Any) -> Any:
-        self._local.deadline = time.monotonic() + self.stall_seconds if self.stall_seconds else None
+        cap = self.stall_seconds or math.inf
+        budget = remaining_call_seconds(cap)
+        if budget <= 0:
+            raise Refused("not_admitted", "no time left for the index query")
+        self._local.deadline = time.monotonic() + budget if math.isfinite(budget) else None
         try:
             return call()
         except sqlite3.OperationalError as error:
             if "interrupt" not in str(error):
                 raise
-            advice = ("the Pond waits no longer for one call; narrow the query" if self.pond_bound
+            advice = ("the Pond waits no longer for one call; narrow the query" if self.pond_bound or budget < cap
                       else "narrow it, or serve with a larger --stall-seconds")
-            raise Failed("timeout", f"query stopped after {self.stall_seconds:g} s (stall guard); {advice}",
+            raise Failed("timeout", f"query stopped after {budget:g} s (stall guard); {advice}",
                          warm=self.warm.get("state")) from None
         finally:
             self._local.deadline = None

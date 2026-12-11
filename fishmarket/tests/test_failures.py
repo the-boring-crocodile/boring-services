@@ -1,6 +1,8 @@
 """Failure boundaries which must preserve a recoverable transfer."""
 import asyncio
 import hashlib
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import pytest
 from boring_fishmarket.storage import Store
@@ -75,6 +77,38 @@ def test_stalled_socket_at_expiry_closes_reader_and_releases_quota(tmp_path):
     finally:store.close()
 
 
+def test_upgrade_keeps_live_empty_payload_and_settles_it_once(tmp_path):
+    root = tmp_path / "state"
+    digest = hashlib.sha256(b"").hexdigest()
+    store = Store(root)
+    try:
+        receipt = store.create("owner", "download", "empty", 0, digest)
+        transfer_id = receipt["id"]
+        store.upload_start(transfer_id, receipt["upload_token"], "empty", 0)
+        store.path(transfer_id, ".part").write_bytes(b"")
+        store.upload_finish(transfer_id, 0, digest)
+        store.release(transfer_id)
+    finally:
+        store.close()
+
+    # Restore the pre-migration schema, retaining the zero-byte ready row.
+    with closing(sqlite3.connect(root / "transfers.sqlite")) as db, db:
+        db.execute("ALTER TABLE transfers DROP COLUMN payload_removed")
+
+    store = Store(root)
+    try:
+        assert store.status(transfer_id, "owner")["state"] == "ready"
+        assert store.path(transfer_id).read_bytes() == b""
+        store.revoke(transfer_id, "owner")
+        assert not store.path(transfer_id).exists()
+        writes = store.db.total_changes
+        store.cleanup()
+        store.cleanup()
+        assert store.db.total_changes == writes
+    finally:
+        store.close()
+
+
 def test_delete_failure_keeps_quota_and_retries(tmp_path,monkeypatch):
     store=Store(tmp_path/"state",max_file=10,quota=10)
     try:
@@ -82,15 +116,32 @@ def test_delete_failure_keeps_quota_and_retries(tmp_path,monkeypatch):
         store.upload_start(id,receipt["upload_token"],"a",1)
         store.path(id,".part").write_bytes(b"x")
         store.upload_finish(id,1,hashlib.sha256(b"x").hexdigest());store.release(id)
-        original=Path.unlink
-        def fail(path,*args,**kwargs):
-            if path==store.path(id):raise PermissionError()
-            return original(path,*args,**kwargs)
-        monkeypatch.setattr(Path,"unlink",fail)
-        with pytest.raises(PermissionError):store.revoke(id,"owner")
-        assert store.status(id,"owner")["state"]=="deleted"
-        assert store.db.execute("SELECT sum(reserved) FROM transfers").fetchone()[0]==1
-        monkeypatch.setattr(Path,"unlink",original)
+        partial = store.path(id, ".part")
+        partial.write_bytes(b"x")
+        original = Path.unlink
+        attempts = []
+
+        def fail(path, *args, **kwargs):
+            if path.stem == id:
+                attempts.append(path)
+            if path == partial:
+                raise PermissionError()
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", fail)
+        assert store.revoke(id, "owner")["revoked"]
+        assert store.status(id, "owner")["state"] == "deleted"
+        store.close()
+        store = Store(tmp_path / "state", max_file=10, quota=10)
+        assert store._row(id)["reserved"] == 1
+        store.create("other", "upload", max_bytes=9)
+        monkeypatch.setattr(Path, "unlink", original)
         store.cleanup()
-        assert store.db.execute("SELECT sum(reserved) FROM transfers").fetchone()[0]==0
-    finally:store.close()
+        assert store._row(id)["reserved"] == 0
+        assert not partial.exists()
+        attempts.clear()
+        monkeypatch.setattr(Path, "unlink", fail)
+        store.cleanup()
+        assert not attempts
+    finally:
+        store.close()

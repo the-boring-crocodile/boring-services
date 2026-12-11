@@ -144,3 +144,26 @@ def test_agent_collects_over_http_without_the_bearer(market):
                 assert (await agent.get(url, headers=header)).status_code == 403
 
     asyncio.run(run())
+
+
+def test_removing_collector_invalidates_only_its_transfers_current_token(tmp_path):
+    store = Store(tmp_path / "state")
+    try:
+        transfer = published(store)
+        other = published(store)
+        store.grant(transfer, "owner", "collector")
+        store.grant(transfer, "owner", "remaining")
+        old = store.collection_receipt(transfer, "collector")["token"]
+        unaffected = store.collection_receipt(other, "owner")["token"]
+        assert readable(store, transfer, old)
+        store.grant(transfer, "owner", "collector", enabled=False)
+        assert not readable(store, transfer, old)
+        assert readable(store, other, unaffected)
+        with pytest.raises(Refused):
+            store.collection_receipt(transfer, "collector")
+        fresh = store.collection_receipt(transfer, "remaining")["token"]
+        store.grant(transfer, "owner", "collector", enabled=False)
+        assert readable(store, transfer, fresh)
+        assert store.collection_receipt(transfer, "owner")["token"]
+    finally:
+        store.close()

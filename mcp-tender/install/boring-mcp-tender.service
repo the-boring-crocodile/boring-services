@@ -1,0 +1,9 @@
+[Unit]
+Description=Connect local MCP servers to Ferry
+
+[Service]
+ExecStart=%h/.local/share/boring-mcp-tender/bin/boring-mcp-tender run --config %h/.config/boring-mcp-tender/tender.json
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
