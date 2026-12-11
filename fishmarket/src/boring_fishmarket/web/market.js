@@ -29,9 +29,17 @@ async function checked(response,upload=false){
 const downloadButton=document.querySelector("#download");
 if(downloadButton)downloadButton.onclick=()=>act(async()=>{
  status.textContent="Claiming your download…";
+ // The cookie is shared by this mount. Two fresh tabs must finish setup in order.
+ if(!navigator.locks)throw new TransferError("Use a browser with Web Locks support to download this file.");
+ await navigator.locks.request("fishmarket-browser:"+prefix,async()=>{
+  const setup=await fetch(prefix+"/api/browser",{method:"POST"});
+  if(!setup.ok)await checked(setup);
+ });
  const result=await checked(await fetch(prefix+"/api/"+id+"/claim",{method:"POST",
  headers:{"Content-Type":"application/json"},body:JSON.stringify({token:token.value})}));
- status.textContent="Download started. Keep this tab to retry within ten minutes.";
+ token.value="";
+ const deadline=new Date(result.retry_until*1000).toLocaleTimeString();
+ status.textContent="Download started. You can retry in this browser until "+deadline+".";
  const link=document.createElement("a");link.href=result.download_url;link.download="";link.click();
 });
 const uploadButton=document.querySelector("#upload");

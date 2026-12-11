@@ -16,6 +16,13 @@ want public.
 - Run the check for what you touched: `python scripts/check.py --common-wheels DIST`.
   `DIST` is a directory with the wheels of the Common release named in
   `.common-ref` ([how to get them](https://github.com/the-boring-crocodile/boring-pond-common/blob/main/README.md#consumers)).
+- For a Fishmarket release, set `FISHMARKET_BROWSER_RUNTIME` to an absolute
+  directory with Node Playwright in `node_modules/playwright` and its matching
+  Firefox in `browsers/`. Run the check above with that variable exported.
+  An explicitly configured runtime is required to work. A developer run with
+  no configured or locally available runtime can skip Firefox. Record the
+  Firefox result and run the native permissions fixture on Windows for a
+  Windows release.
 - Contributions come in under the project's licences (COPYING.md): code under
   the GNU AGPL 3.0 or later, documentation under CC BY-SA 4.0, the files
   COPYING.md marks public domain under CC0.

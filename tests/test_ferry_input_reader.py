@@ -23,10 +23,12 @@ def test_injected_reader_owns_every_content_read(config, tmp_path):
     documents = {
         path: json.dumps({"backends": {"a": {"service": "front.json",
             "upstream": {"url_file": "../url", "headers_file": "../headers.json"},
-            "guide_file": "../guide.md"}}}),
+            "guide_file": "../guide.md"}},
+            "dial_in": {"devices": {"anna": {"credential_file": "devices/anna.sha256"}}}}),
         path.parent / "../url": "http://example.test/mcp\n",
         path.parent / "../headers.json": '{"X-Api-Key": "synthetic"}',
         path.parent / "../guide.md": "A guide",
+        path.parent / "devices/anna.sha256": "a" * 64 + "\n",
     }
     calls = []
     def read_text(source, encoding):
@@ -36,21 +38,24 @@ def test_injected_reader_owns_every_content_read(config, tmp_path):
     backend, = ferry.backends
     assert (backend.url, backend.headers, backend.guide) == (
         "http://example.test/mcp", {"X-Api-Key": "synthetic"}, "A guide")
-    assert calls == [(path, "utf-8"), (path.parent / "../url", "utf-8"),
-                     (path.parent / "../headers.json", "utf-8"), (path.parent / "../guide.md", "utf-8-sig")]
+    assert ferry.dial_in.devices == {"anna": "a" * 64}
+    assert calls == [(path, "utf-8"), (path.parent / "devices/anna.sha256", "utf-8"),
+                     (path.parent / "../url", "utf-8"), (path.parent / "../headers.json", "utf-8"),
+                     (path.parent / "../guide.md", "utf-8-sig")]
 
 
-@pytest.mark.parametrize("field", ["config", "url_file", "headers_file", "guide_file"])
+@pytest.mark.parametrize("field", ["config", "url_file", "headers_file", "guide_file", "credential_file"])
 def test_reader_refusal_is_never_hidden_by_optional_guide_or_json_diagnostics(config, tmp_path, field):
     class InputRefused(Exception):
         pass
     path = tmp_path / "config.json"
     data = {"backends": {"a": {"service": "front.json", "upstream": {
-        "url_file": "url", "headers_file": "headers.json"}, "guide_file": "guide.md"}}}
+        "url_file": "url", "headers_file": "headers.json"}, "guide_file": "guide.md"}},
+        "dial_in": {"devices": {"anna": {"credential_file": "anna.sha256"}}}}
     documents = {"config.json": json.dumps(data), "url": "http://example.test/mcp",
-                 "headers.json": "{}", "guide.md": "guide"}
+                 "headers.json": "{}", "guide.md": "guide", "anna.sha256": "a" * 64}
     blocked = {"config": "config.json", "url_file": "url", "headers_file": "headers.json",
-               "guide_file": "guide.md"}[field]
+               "guide_file": "guide.md", "credential_file": "anna.sha256"}[field]
     def read_text(source, encoding):
         if source.name == blocked:
             raise InputRefused("unsafe input")

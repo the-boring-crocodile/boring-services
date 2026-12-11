@@ -117,9 +117,8 @@ index the small descriptor table in temporary connection-local storage.
 
 ## Query deadlines
 
-HTTP query execution is capped at 28 seconds (or a smaller positive
-`--stall-seconds`). The Pond shared service client allows 30 seconds including
-authentication/transport; its controller waits another two seconds for the worker
-result. Earlier caller cancellation/deadlines can still end the wait. Heartbeats
-and authority calls retain their short independent bounds. HTTP never disables
-the query guard, even with `--stall-seconds 0`.
+In a Pond, HTTP query execution is capped at 96 seconds, narrowed by any
+shorter caller budget or positive `--stall-seconds`. The current Pond client
+allows up to 98 seconds for service transport within the shared foreground
+request. Heartbeats and authority calls keep their own short limits.
+`--stall-seconds 0` keeps the Pond query cap when registered.

@@ -20,6 +20,7 @@ from .upload_io import disk_call, append, durable
 
 log = logging.getLogger("boring_fishmarket")
 COOKIE = "fishmarket-browser"
+BROWSER_ID = re.compile(r"[A-Za-z0-9_-]{43}")
 HEADERS = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
@@ -127,6 +128,7 @@ class App:
                 self.upload_page,
                 methods=["GET", "HEAD"],
             ),
+            Route(self.prefix + "/api/browser", self.prepare_browser, methods=["POST"]),
             Route(self.prefix + "/web/{asset}", self.asset, methods=["GET", "HEAD"]),
             Route(
                 self.prefix + "/api/{transfer_id}/claim", self.claim, methods=["POST"]
@@ -257,9 +259,6 @@ class App:
             return Response(status_code=404)
         # Direction comes from the public link, never a private-state lookup.
         # Generic page even for unknown IDs: no filename, existence or state disclosure.
-        browser = request.cookies.get(COOKIE)
-        if not browser or not re.fullmatch(r"[A-Za-z0-9_-]{43}", browser):
-            browser = secrets.token_urlsafe(32)
         web = Path(__file__).parent / "web"
         text = (web / "page.html").read_text(encoding="utf-8")
         content = (web / (direction + ".html")).read_text(encoding="utf-8")
@@ -272,14 +271,22 @@ class App:
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; img-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         )
+        return response
+
+    async def prepare_browser(self, request):
+        # A dropped setup response is harmless. Only a cookie returned by the
+        # browser on a later request can become the owner of a transfer.
+        try:
+            self.browser_origin(request)
+        except Outcome as exc:
+            return self.problem(exc)
+        browser = request.cookies.get(COOKIE, "")
+        if not BROWSER_ID.fullmatch(browser):
+            browser = secrets.token_urlsafe(32)
+        response = Response(status_code=204)
         response.set_cookie(
-            COOKIE,
-            browser,
-            path=self.prefix,
-            httponly=True,
-            secure=self.secure,
-            samesite="strict",
-            max_age=86400,
+            COOKIE, browser, path=self.prefix, httponly=True, secure=self.secure,
+            samesite="strict", max_age=86400,
         )
         return response
 
@@ -294,8 +301,8 @@ class App:
             ):
                 raise Refused("invalid_request", "claim needs token")
             browser = request.cookies.get(COOKIE, "")
-            if not re.fullmatch(r"[A-Za-z0-9_-]{43}", browser):
-                raise Refused("forbidden", "open transfer page first")
+            if not BROWSER_ID.fullmatch(browser):
+                raise Refused("forbidden", "Allow cookies in this browser and try Download again.")
             until = await disk_call(
                 self.store.claim, request.path_params["transfer_id"], body["token"], browser
             )

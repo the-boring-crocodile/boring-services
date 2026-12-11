@@ -1,0 +1,18 @@
+# The Ferry device agent as a systemd user service on a Linux laptop
+# (mcp-ferry README, Installing the agent on Linux). Copy to
+# ~/.config/systemd/user/, then: systemctl --user enable --now boring-ferry-device
+# It connects out only; it listens on nothing.
+
+[Unit]
+Description=Boring Ferry device agent (dials Ferry, relays to local MCP servers)
+
+[Service]
+ExecStart=%h/.local/share/boring-ferry-device/bin/boring-mcp-ferry device --config %h/.config/boring-ferry-device/device.json
+# The agent reconnects by itself; it exits only on a signal or a configuration error.
+Restart=on-failure
+RestartSec=30
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

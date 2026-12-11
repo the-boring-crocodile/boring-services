@@ -1,12 +1,13 @@
 # Boring Fishmarket
 
-Temporary one-file handovers between an agent and a person's browser: the
-agent puts a file in and gives the person a link, or gives the person an
-upload link and collects what they put in.
+Fishmarket transfers one file between an agent and a person's browser. By
+default, the sender gives the recipient a URL and a separate transfer token.
+An operator can enable single-link delivery with `--unsafe-url-auth`. That
+link carries the token in its fragment. Anyone holding it can act first.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../docs/fishmarket-dark.svg">
-  <img alt="Fishmarket, one file, one link, gone when done: the AI agent asks Fishmarket for transfers over MCP and holds only receipts; the transfer helper next to the agent streams the bytes over HTTPS from and to its own local files; the person's browser downloads or uploads over HTTPS with the link and token the agent handed over. Once the person presses Download, that browser has ten minutes; the link lasts until the transfer expires, after 24 hours. The server keeps one file per transfer in its stall, gone after the download or once the agent acknowledges it. The bytes never pass through MCP." src="../docs/fishmarket.svg">
+  <img alt="The agent receives transfer receipts over MCP. The helper and the browser exchange file bytes with Fishmarket over HTTPS. One browser can claim an outbound file and retry until its deadline. For inbound files the helper verifies a saved copy before acknowledging collection." src="../docs/fishmarket.svg">
 </picture>
 
 ## Why
@@ -17,8 +18,7 @@ needed, and sending megabytes through tool results is wasteful. Files still
 have to move: a release bundle to a Windows machine
 that cannot reach the Pond's host, a log or an export from a person's laptop
 into a Pond, a zip of results back. Fishmarket is the market stall between
-them: one file, one link, verified on both ends, gone when done. And as at
-any good fish stall, there is a strict no-returns policy on fish.
+them. And as at any good fish stall, there is a strict no-returns policy on fish.
 
 ## How it works
 
@@ -27,19 +27,19 @@ The MCP tools carry only receipts; the bytes use separate HTTP endpoints
 small helper (`boring-fishmarket-transfer`) that reads and writes its own
 local files and never asks the server to read a path or fetch a URL.
 
-- **Agent to person:** the helper deposits the file with its exact size and
-  SHA-256; the agent gets a link and, separately, a token for the person. The
-  person opens the link and presses Download; that browser then has ten
-  minutes (retries and resumes included), and no second browser can claim
-  it. Then the file is gone.
-- **Person to agent:** the agent asks for an upload link (with a size limit)
-  and gives it to the person; the upload counts only once every byte arrived.
-  The agent collects the file, checks size and SHA-256, publishes it without
-  overwriting anything, and only then acknowledges, which deletes it on the
-  server. An agent inside a Pond, which never holds the service bearer,
-  collects with the token from `collection_receipt`: one upload, ten minutes
-  from issue (never past the transfer), any number of reads and resumes; a new
-  receipt replaces it, acknowledging ends it.
+- **Agent to person.** Anna deposits revision C of a plan. Fishmarket checks
+  the uploaded bytes against the helper's size and SHA-256. Anna sends that
+  revision's URL and token to the customer, who opens the page, pastes the
+  token and clicks Download. The first
+  browser to claim the file can retry or resume until the deadline on the
+  page. Only the customer can confirm that they saved the plan.
+- **Person to agent.** The agent creates an upload slot with a size limit.
+  The person chooses a file and uploads it. The collecting helper verifies
+  size and SHA-256, saves the file without overwriting an existing file,
+  then acknowledges collection so Fishmarket can remove its copy.
+  An agent inside a Pond can read with a `collection_receipt` token for ten
+  minutes from issue or until transfer expiry, whichever comes first.
+  A new receipt replaces that token and acknowledgement ends it.
 - Every transfer expires (24 hours by default), and its owner can revoke it at
   any time. One process with one private state folder; SQLite keeps the
   bookkeeping.
@@ -56,9 +56,10 @@ below. [MCP tools](#mcp-tools) lists permissions; [Lifecycle and limits](#lifecy
 explains expiry and recovery. Fishmarket is a handover, not an archive: keep the
 source file until the recipient has confirmed it arrived.
 
-Install: [README](../README.md#installing-on-linux) (`--edge-network`,
-`--unsafe-url-auth`), or natively ([CONFIGURATION](../docs/CONFIGURATION.md)),
-then `boring-fishmarket --config config.json --state-dir state`. Its public
+See [Linux installation](https://github.com/the-boring-crocodile/boring-services/blob/fishmarket-v0.2.1/README.md#installing-on-linux)
+for `--edge-network` and `--unsafe-url-auth`. For a native installation use
+[CONFIGURATION](../docs/CONFIGURATION.md), then run
+`boring-fishmarket --config config.json --state-dir state`. Its public
 URL is the browser base plus `/mcp`; HTTPS, or HTTP on loopback for tests.
 
 The helper streams from/to its own local filesystem, never asks the server to
@@ -73,6 +74,12 @@ boring-fishmarket-transfer --url https://crocodile-url.example.test/fishmarket/m
 boring-fishmarket-transfer --url https://crocodile-url.example.test/fishmarket/mcp --token-file token.txt collect TRANSFER_ID received.zip
 boring-fishmarket-transfer --url https://crocodile-url.example.test/fishmarket/mcp --token-file token.txt ack TRANSFER_ID received.zip
 ```
+
+The helper prints the allocated transfer ID to stderr before uploading. The final
+JSON receipt goes to stdout. If the receipt is lost, use `list` to check the ID.
+For a ready deposit, run `open-download TRANSFER_ID` with the same connection
+options. This issues a new link for the existing file and invalidates the previous
+download token. A transfer already claimed by a browser keeps its existing claim.
 
 Without the helper, as an agent inside a Pond: call `collection_receipt`, then
 fetch `download_url` with its token into a new destination, compare the local
@@ -94,11 +101,12 @@ Upload and download links open separate pages showing only the relevant action.
 The page direction is carried by /upload/ID or /download/ID; rendering never
 looks up private transfer state, even for unknown IDs.
 
-Download needs an explicit button. GET/HEAD previews do not claim. First claim
-binds to that browser's cookie; same-browser retry/range access lasts exactly
-ten minutes. The original token cannot admit a second browser. At the deadline
-access stops and payload/session are removed, including stalled readers.
-This window is not proof that the browser saved the file.
+Clicking Download establishes an HttpOnly cookie and then claims the transfer.
+GET/HEAD previews leave the transfer ready. The browser uses Web Locks to
+coordinate cookie setup across tabs. The claiming browser can retry the whole
+file or a byte range until the deadline shown on the page. A different browser
+cannot take over that claim. Once the deadline passes, reads stop and cleanup
+removes the payload after active readers release it.
 
 Upload completes only after the entire declared body arrives. Its capability
 is then consumed. A ready inbound file stays until its creator or an explicitly
@@ -110,11 +118,11 @@ delete its copy. If that flush fails nothing is acknowledged and the remote
 copy stays (`AcknowledgementWithheld`); `ack` flushes the same way. The
 service likewise fsyncs its payload directory after renaming an upload into
 place and before marking it ready. A lost ack leaves the local file published:
-retry `ack` with that same ID/file. Filesystems without hard-link support
-refuse publication and retain the remote file. On Windows Python cannot flush
-a directory: collection there acknowledges after the NTFS link without a
-flush and reports `directory_flushed: false`, claiming no crash guarantee for
-the new name. Native Windows behavior still needs acceptance.
+run `ack TRANSFER_ID FILE` with the verified local file. Filesystems without hard-link support
+refuse publication and retain the remote file. On Windows the helper acknowledges collection after creating the NTFS hard link
+and reports `directory_flushed: false`. A successful collection leaves the new
+file with the private destination folder’s inherited permissions. The directory
+entry can still be lost if the machine loses power before NTFS persists it.
 
 ## MCP tools
 
@@ -129,6 +137,11 @@ the new name. Native Windows behavior still needs acceptance.
 | acknowledge | Authorized reader; verified inbound collection, idempotent retry |
 | grant_collector | Owner writer; one exact verified author, grant/revoke |
 | revoke_transfer | Owner writer; invalidate and remove transfer |
+
+Removing a collector grant invalidates the current collection token for that
+transfer. Remaining authorized collectors can request a fresh receipt. An
+active read stops at its next authorization check. Bytes already delivered
+remain with the recipient.
 
 `acknowledge` needs reader access only, and only the transfer's creator or a
 granted collector may call it: collecting ends with the acknowledgement, so a
@@ -152,19 +165,28 @@ outcome is failed/limit and no file is published; inspect the transfer before re
 Defaults: 24h from creation, 2 GiB per file, 10 GiB total live/reserved bytes.
 Upload slots reserve their maximum before receiving bytes; completed files use
 actual size. Empty files work. Claims replace the original deadline with their
-fixed ten-minute window. Upload requests also have a fixed ten-minute deadline
-bounded by original transfer expiry. Status/polling/retries never extend expiry.
+retry deadline. The default window is ten minutes or one second per MiB,
+whichever is longer. Uploads use the same size-based window, bounded by the
+original transfer expiry. Status/polling/retries never extend expiry.
 
 One ASGI process, private SQLite metadata and opaque-ID payloads. Process lock
 rejects a second writer. Startup removes interrupted/unpublished partials and
 resets interrupted upload slots for retry; it fails visibly for missing published
 files. In-process sweep every five seconds, plus operation/startup checks. Failed
-deletion retains quota and logs a safe error category; retry or operator inspection
-is needed. Terminal receipts/grants remain until original expiry + 24h for ack
-retry, then are pruned. Runtime state is temporary and must be excluded from backup.
+deletion retains quota and logs the transfer ID and error category. The service
+retries cleanup. Once the files are gone, it can release the reservation.
+Terminal receipts are eligible for pruning 24 hours after original expiry.
+Exclude this temporary runtime state from backups.
 
-Tokens are hashed at rest. Browser links carry fragments; JS clears them before
-an action. Cookies are HttpOnly/SameSite Strict, prefix scoped and Secure on HTTPS.
+Fishmarket can hold **4,096 transfer records**, including retained terminal
+receipts. If creation reports `transfer metadata capacity reached`, check
+receipt retention and pending cleanup even when disk space is free.
+`temporary storage quota reached` refers to the separate byte limit.
+
+Transfer tokens are hashed at rest. For single-link delivery, the page reads
+the token from the fragment and clears the fragment before the user acts.
+Cookies are HttpOnly, SameSite=Strict, scoped to the service prefix and Secure
+on HTTPS.
 The fragment parameter is named `this-is-unsafe-dont-do-this-auth`, matching
 Canvas's explicit warning. Existing `#token=` links remain readable by the
 browser page during this change, but new links use the warning name.
