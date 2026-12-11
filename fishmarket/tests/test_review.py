@@ -257,6 +257,7 @@ def test_download_waits_for_the_store_lock_off_the_event_loop(market, monkeypatc
             assert (await upload(browser, receipt, data, "big.bin")).status_code == 200
             link = browser_receipt(BASE, store.open_download(receipt["id"], owner()))
             await browser.get(link["url"])
+            assert (await browser.post(BASE + "/api/browser", headers={"Origin": ORIGIN})).status_code == 204
             claimed = await browser.post(BASE + "/api/" + receipt["id"] + "/claim",
                                          json={"token": link["token"]}, headers={"Origin": ORIGIN})
             assert claimed.status_code == 200

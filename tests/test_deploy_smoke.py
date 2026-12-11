@@ -73,7 +73,7 @@ def steps(monkeypatch):
     return module
 
 
-def run_smoke(steps, monkeypatch, answers, logs="", pond=True):
+def run_smoke(steps, monkeypatch, answers, logs="", pond=True, component="boring-canvas"):
     calls = []
     config = {"": {"url": URL, "authority_url": "https://authority.invalid" if pond else None}}
 
@@ -95,7 +95,8 @@ def run_smoke(steps, monkeypatch, answers, logs="", pond=True):
     monkeypatch.setattr(steps, "_compose", compose)
     monkeypatch.setattr(steps.urllib.request, "urlopen", web(answers))
     said = []
-    steps.smoke(deploy_context(home=Path("/opt/boring-canvas"), run=run, log=said.append))
+    steps.smoke(deploy_context(home=Path("/opt") / component, run=run, log=said.append,
+                               release=types.SimpleNamespace(component=component)))
     return said, calls
 
 
@@ -154,6 +155,27 @@ def test_latest_outcome_since_start_decides(steps, monkeypatch):
 def test_no_pond_needs_no_registration(steps, monkeypatch):
     said, calls = run_smoke(steps, monkeypatch, RIGHT, "", pond=False)
     assert not any(c[0] in ("logs", "ps") for c in calls)
+
+
+@pytest.mark.parametrize("broken", [None, "page", "script", "html-fallback"])
+def test_fishmarket_customer_routes_through_public_prefix(steps, monkeypatch, broken):
+    base = URL.removesuffix("/mcp")
+    page = base + "/download/" + "0" * 32
+    script = base + "/web/market.js"
+    html = b'<button id="download"></button><script src="/services/canvas/web/market.js"></script>'
+    answers = {**RIGHT, page: Answer(200, html, Content_Type="text/html; charset=utf-8"),
+               script: Answer(200, b"/* fixture */", Content_Type="text/javascript")}
+    if broken == "page":
+        answers[page] = Answer(200, b"Welcome", Content_Type="text/html")
+    elif broken == "script":
+        del answers[script]
+    elif broken == "html-fallback":
+        answers[script] = answers[page]
+    if broken:
+        with pytest.raises(boring_deploy.Failure, match="download page|download script"):
+            run_smoke(steps, monkeypatch, answers, pond=False, component="boring-fishmarket")
+    else:
+        run_smoke(steps, monkeypatch, answers, pond=False, component="boring-fishmarket")
 
 
 def test_metadata_url_follows_the_sdk():

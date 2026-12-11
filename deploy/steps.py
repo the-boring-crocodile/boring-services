@@ -436,6 +436,23 @@ def endpoint_identity(url):
     return None
 
 
+def _fishmarket_browser_routes(url):
+    """Probe the customer entry point and the script required by Download."""
+    base = url.rstrip("/").removesuffix("/mcp")
+    page = base + "/download/" + "0" * 32  # generic page, no transfer or claim
+    script = "/web/market.js"
+    status, headers, body = _get(page)
+    source = f'src="{urlsplit(base).path}{script}"'.encode()
+    if (status != 200 or "text/html" not in headers.get("Content-Type", "")
+            or b'id="download"' not in body or source not in body):
+        return f"{page} answers {status} without the Fishmarket download page"
+    status, headers, body = _get(base + script)
+    mime = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    if status != 200 or mime not in {"text/javascript", "application/javascript"} or not body.strip():
+        return f"{base}{script} answers {status} without the download script"
+    return None
+
+
 def _instant(text):
     """A Docker RFC 3339 timestamp (nanoseconds, Z) as an aware datetime, or None."""
     match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", text.strip())
@@ -494,6 +511,8 @@ print(json.dumps(frontend_metadata(sys.argv[1])))
     if config.get("url"):
         while True:
             problem = endpoint_identity(config["url"])
+            if problem is None and ctx.release.component == "boring-fishmarket":
+                problem = _fishmarket_browser_routes(config["url"])
             if problem is None:
                 break
             if time.monotonic() > deadline:

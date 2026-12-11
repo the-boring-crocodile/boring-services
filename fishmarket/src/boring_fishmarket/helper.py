@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from contextlib import AsyncExitStack
+import sys
 import tempfile
 from urllib.parse import quote, urlsplit
 import httpx2
@@ -125,12 +126,15 @@ class TransferClient:
             raise outcome(data["code"], data["message"], **details)
         return data
 
-    async def deposit(self, path):
+    async def deposit(self, path, *, on_allocated=None):
         size, sha = await asyncio.to_thread(digest_file, path)
         receipt = await self.call(
             "create_transfer",
             {"direction": "download", "name": path.name, "size": size, "sha": sha},
         )
+
+        if on_allocated is not None:
+            on_allocated(receipt["id"])
 
         async def chunks():
             with path.open("rb") as handle:
@@ -219,6 +223,25 @@ class TransferClient:
         return {**result, "directory_flushed": flushed}
 
 
+def cli_failure(exc, allocated):
+    # The MCP task groups can wrap the recovery exception during client teardown.
+    for kind, message in (
+        (AcknowledgementUnknown, "Local file verified and published. Retry ack ID FILE with the same ID and file."),
+        (AcknowledgementWithheld, "Local file published. Directory flush failed and acknowledgement was withheld. Retry ack ID FILE with the same ID and file."),
+    ):
+        if isinstance(exc, kind) or (isinstance(exc, ExceptionGroup) and exc.subgroup(kind)):
+            return {"failed": True, "type": kind.__name__, "message": message}
+    if allocated is not None:
+        return {
+            "failed": True, "type": type(exc).__name__, "id": allocated,
+            "message": "Check the transfer with list. If it is ready, run open-download ID to get a new link.",
+        }
+    return {
+        "failed": True, "type": type(exc).__name__,
+        "message": "Transfer did not complete; inspect status/local destination before retrying.",
+    }
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--url", required=True)
@@ -235,18 +258,28 @@ def main():
         command = sub.add_parser(name)
         command.add_argument("id")
         command.add_argument("file", type=Path)
+    sub.add_parser("open-download", help="issue a fresh link for a ready deposit").add_argument("id")
     upload = sub.add_parser("upload-link")
     upload.add_argument("--max-bytes", type=int)
     sub.add_parser("ready")
     sub.add_parser("list")
     args = p.parse_args()
 
+    allocated = None
+
+    def report_allocation(transfer_id):
+        nonlocal allocated
+        allocated = transfer_id
+        print(json.dumps({"allocated": transfer_id}), file=sys.stderr, flush=True)
+
     async def run():
         async with TransferClient(
             args.url, args.token_file.read_text(encoding="utf-8").strip()
         ) as client:
             if args.command == "deposit":
-                result = await client.deposit(args.file)
+                result = await client.deposit(args.file, on_allocated=report_allocation)
+            elif args.command == "open-download":
+                result = await client.call("open_download", {"transfer_id": args.id})
             elif args.command == "collect":
                 result = await client.collect(args.id, args.file)
             elif args.command == "ack":
@@ -266,22 +299,7 @@ def main():
         asyncio.run(run())
     except Exception as exc:
         # Avoid raw HTTP exceptions containing capabilities, filenames or source paths.
-        print(
-            json.dumps(
-                {
-                    "failed": True,
-                    "type": type(exc).__name__,
-                    "message": (
-                        "Local file verified and published; retry ack with the same ID and file."
-                        if isinstance(exc, AcknowledgementUnknown)
-                        else "Local file published but its directory could not be flushed; not "
-                        "acknowledged, the remote copy stays; retry ack with the same ID and file."
-                        if isinstance(exc, AcknowledgementWithheld)
-                        else "Transfer did not complete; inspect status/local destination before retrying."
-                    ),
-                }
-            )
-        )
+        print(json.dumps(cli_failure(exc, allocated)))
         raise SystemExit(1)
 
 

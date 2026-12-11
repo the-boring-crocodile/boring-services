@@ -149,12 +149,23 @@ def test_browser_claim_preview_origin_range_expiry(market):
             endpoint=BASE+"/api/"+receipt["id"]+"/claim"
             assert (await a.post(endpoint,json={"token":link["token"]})).status_code==403
             assert (await a.post(endpoint,json={"token":link["token"]},headers={"Origin":"https://evil.test"})).status_code==403
+            setup=BASE+"/api/browser"
+            assert (await a.post(setup)).status_code==403
+            assert (await a.post(endpoint,json={"token":link["token"]},headers={"Origin":ORIGIN})).status_code==403
+            assert store.status(receipt["id"],owner())["state"]=="ready"
+            prepared=await a.post(setup,headers={"Origin":ORIGIN})
+            assert prepared.status_code==204
+            cookie=prepared.headers["set-cookie"].lower()
+            assert "httponly" in cookie and "samesite=strict" in cookie and "path=/fishmarket" in cookie
             claimed=await a.post(endpoint,json={"token":link["token"]},headers={"Origin":ORIGIN})
             assert claimed.status_code==200
             until=claimed.json()["retry_until"]
-            assert (await a.post(endpoint,json={"token":link["token"]},headers={"Origin":ORIGIN})).json()["retry_until"]==until
+            assert "set-cookie" not in page.headers
+            store.clock = lambda: until - 60  # a late retry has one minute left
+            assert (await a.post(endpoint,json={"token":""},headers={"Origin":ORIGIN})).json()["retry_until"]==until
             async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app),base_url=ORIGIN) as b:
                 await b.get(link["url"])
+                assert (await b.post(setup,headers={"Origin":ORIGIN})).status_code==204
                 assert (await b.post(endpoint,json={"token":link["token"]},headers={"Origin":ORIGIN})).status_code==403
             file=BASE+"/api/"+receipt["id"]+"/download"
             assert (await a.get(file,headers={"Range":"bytes=2-4"})).content==b"234"
@@ -165,6 +176,52 @@ def test_browser_claim_preview_origin_range_expiry(market):
             store.clock=lambda:until+1
             assert (await a.get(file)).status_code==404
             store.cleanup();assert not store.path(receipt["id"]).exists()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("lost", ["setup", "claim"])
+def test_first_download_survives_a_lost_response(market, lost):
+    app, store, *_ = market
+    data = b"first download"
+    receipt = store.create(owner(), "download", "file.txt", len(data), hashlib.sha256(data).hexdigest())
+    transfer_id = receipt["id"]
+    setup_url = BASE + "/api/browser"
+    claim_url = BASE + "/api/" + transfer_id + "/claim"
+    lost_url = setup_url if lost == "setup" else claim_url
+    origin = {"Origin": ORIGIN}
+
+    class LoseOneResponse(httpx2.ASGITransport):
+        async def handle_async_request(self, request):
+            response = await super().handle_async_request(request)
+            if str(request.url) == lost_url and self.armed:
+                self.armed = False
+                assert response.is_success
+                await response.aclose()
+                raise httpx2.ReadError("connection lost before response headers")
+            return response
+
+    async def run():
+        transport = LoseOneResponse(app=app)
+        transport.armed = True
+        async with httpx2.AsyncClient(transport=transport, base_url=ORIGIN) as browser:
+            assert (await upload(browser, receipt, data)).status_code == 200
+            token = store.open_download(transfer_id, owner())["token"]
+
+            async def click():
+                setup = await browser.post(setup_url, headers=origin)
+                assert setup.status_code == 204
+                return await browser.post(claim_url, json={"token": token}, headers=origin)
+
+            with pytest.raises(httpx2.ReadError):
+                await click()
+            status = store.status(transfer_id, owner())
+            assert status["state"] == ("ready" if lost == "setup" else "claimed")
+            claimed = await click()
+            assert claimed.status_code == 200
+            if lost == "claim":
+                assert claimed.json()["retry_until"] == status["claim_until"]
+            assert (await browser.get(claimed.json()["download_url"])).content == data
+
     asyncio.run(run())
 
 
